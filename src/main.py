@@ -3,11 +3,12 @@ import sys
 
 from datetime import date, timedelta
 
-from PySide6.QtCore import QDate, QObject, QThread, Qt, Signal
+from PySide6.QtCore import QDate, QObject, QPointF, QRectF, QThread, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QDateEdit,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QSizePolicy, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 PERIODOS = ["Dia", "Semana", "Mês", "Ano"]
@@ -28,6 +29,90 @@ def intervalo(tipo: str, ref: date) -> tuple[date, date]:
 def fmt_horas(seconds: int) -> str:
     h, m = divmod(round(seconds / 60), 60)
     return f"{h}h{m:02d}"
+
+MESES = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"]
+# Uma cor fixa por mês do calendário (Jan..Dez), para o mesmo mês ter sempre a mesma cor.
+CORES_MES = ["#3B82F6", "#F97316", "#10B981", "#EF4444", "#8B5CF6", "#EAB308",
+             "#06B6D4", "#EC4899", "#84CC16", "#F43F5E", "#6366F1", "#14B8A6"]
+
+
+def ultimos_meses(ref: date, n: int = 12) -> list[tuple[int, int]]:
+    """(ano, mês) dos n meses que terminam no mês de `ref`, do mais antigo ao atual."""
+    idx = ref.year * 12 + ref.month - 1
+    return [divmod(i, 12) for i in range(idx - n + 1, idx + 1)]
+
+
+def fmt_horas_dec(seconds: float) -> str:
+    texto = f"{seconds / 3600:.1f}".replace(".", ",")
+    return (texto[:-2] if texto.endswith(",0") else texto) + "h"
+
+
+class BarChart(QWidget):
+    """Barras mensais, cada mês com sua cor; o mês atual fica em destaque."""
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(260)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.meses: list[tuple[int, int]] = []
+        self.valores: list[int] = []  # segundos, mesma ordem de `meses`
+        self.media = 0.0
+
+    def set_data(self, meses, valores, media):
+        self.meses, self.valores, self.media = meses, valores, media
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if not self.meses:
+            return
+        w, h = self.width(), self.height()
+        left, right, top, bottom = 44, 12, 22, 44
+        area = QRectF(left, top, w - left - right, h - top - bottom)
+        maxh = max(max(self.valores, default=0), self.media, 3600) / 3600
+        passo = next(s for s in (1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000) if maxh / s <= 6)
+        topo = (int(maxh // passo) + 1) * passo
+        fonte = QFont(self.font())
+        fonte.setPointSize(10)
+        p.setFont(fonte)
+        grade, texto = QColor(128, 128, 128, 60), self.palette().text().color()
+
+        for v in range(0, int(topo) + 1, passo):  # grade horizontal e eixo Y
+            y = area.bottom() - area.height() * v / topo
+            p.setPen(QPen(grade, 1))
+            p.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
+            p.setPen(texto)
+            p.drawText(QRectF(0, y - 9, left - 6, 18), Qt.AlignRight | Qt.AlignVCenter, f"{v}h")
+
+        n = len(self.meses)
+        slot = area.width() / n
+        larg = slot * 0.62
+        for i, ((ano, mes), seg) in enumerate(zip(self.meses, self.valores)):
+            atual = i == n - 1
+            cor = QColor(CORES_MES[mes])
+            x = area.left() + slot * i + (slot - larg) / 2
+            altura = area.height() * (seg / 3600) / topo
+            barra = QRectF(x, area.bottom() - altura, larg, altura)
+            p.setPen(QPen(texto, 2) if atual else Qt.NoPen)
+            p.setBrush(cor)
+            p.drawRoundedRect(barra, 3, 3)
+            p.setPen(texto)
+            f = QFont(fonte)
+            f.setBold(atual)
+            p.setFont(f)
+            p.drawText(QRectF(x - slot, barra.top() - 18, larg + 2 * slot, 16),
+                       Qt.AlignHCenter | Qt.AlignBottom, fmt_horas_dec(seg).replace("h", ""))
+            p.drawText(QRectF(area.left() + slot * i, area.bottom() + 4, slot, 38),
+                       Qt.AlignHCenter | Qt.AlignTop,
+                       f"{MESES[mes]}\n{str(ano)[2:]}")
+            p.setFont(fonte)
+
+        if self.media > 0:  # média dos meses anteriores ao atual
+            y = area.bottom() - area.height() * (self.media / 3600) / topo
+            p.setPen(QPen(texto, 1.4, Qt.DashLine))
+            p.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
+
 
 import config
 from jira_client import JiraClient, JiraError
@@ -64,6 +149,26 @@ class HoursWorker(QObject):
         try:
             client = JiraClient(self.cfg["url"], self.cfg["email"], self.cfg["token"])
             self.done.emit(self.req_id, client.get_worked_hours(self.account_id, self.start, self.end))
+        except JiraError as e:
+            self.failed.emit(self.req_id, str(e))
+        except Exception as e:
+            self.failed.emit(self.req_id, f"Erro inesperado: {e}")
+
+
+class MonthlyWorker(QObject):
+    done = Signal(int, dict)
+    failed = Signal(int, str)
+
+    def __init__(self, cfg: dict, req_id: int, account_id: str, start: str, end: str):
+        super().__init__()
+        self.cfg, self.req_id = cfg, req_id
+        self.account_id, self.start, self.end = account_id, start, end
+
+    def run(self):
+        try:
+            client = JiraClient(self.cfg["url"], self.cfg["email"], self.cfg["token"])
+            self.done.emit(self.req_id,
+                           client.get_monthly_hours(self.account_id, self.start, self.end))
         except JiraError as e:
             self.failed.emit(self.req_id, str(e))
         except Exception as e:
@@ -112,6 +217,9 @@ class Window(QWidget):
         self.hours_threads = []  # mantém as threads vivas até terminarem
         self.hours_req = 0
         self.total_prefixo = "Total: "
+        self.dash_threads = []
+        self.dash_req = 0
+        self.dash_cache = {}  # account_id -> {'YYYY-MM': segundos}
 
         self.combo = QComboBox()
         self.combo.setEditable(True)  # permite digitar para filtrar
@@ -143,6 +251,8 @@ class Window(QWidget):
         lay.addWidget(QLabel("Pessoas com acesso ao Jira:"))
         lay.addWidget(self.combo)
         lay.addWidget(self.status)
+        horas_tab = QWidget()
+        hl = QVBoxLayout(horas_tab)
         periodo = QHBoxLayout()
         periodo.addWidget(QLabel("Período:"))
         periodo.addWidget(self.periodo)
@@ -151,9 +261,34 @@ class Window(QWidget):
         self.intervalo_lbl = QLabel("")
         periodo.addWidget(self.intervalo_lbl)
         periodo.addStretch()
-        lay.addLayout(periodo)
-        lay.addWidget(self.total)
-        lay.addWidget(self.table)
+        hl.addLayout(periodo)
+        hl.addWidget(self.total)
+        hl.addWidget(self.table)
+
+        dash_tab = QWidget()
+        dl = QVBoxLayout(dash_tab)
+        self.dash_titulo = QLabel("Selecione uma pessoa.")
+        self.dash_titulo.setStyleSheet("font-size: 16px; font-weight: bold;")
+        self.kpi_atual, self.kpi_media, self.kpi_var = QLabel(), QLabel(), QLabel()
+        kpis = QHBoxLayout()
+        for lbl in (self.kpi_atual, self.kpi_media, self.kpi_var):
+            lbl.setStyleSheet("font-size: 14px; padding: 8px 12px; border: 1px solid rgba(128,128,128,0.5); "
+                              "border-radius: 8px;")
+            kpis.addWidget(lbl)
+        self.chart = BarChart()
+        self.dash_legenda = QLabel("")
+        self.dash_legenda.setStyleSheet("color: gray;")
+        dl.addWidget(self.dash_titulo)
+        dl.addLayout(kpis)
+        dl.addWidget(self.chart, 1)
+        dl.addWidget(self.dash_legenda)
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(horas_tab, "Horas")
+        self.tabs.addTab(dash_tab, "Dashboard")
+        self.tabs.currentChanged.connect(self.load_dashboard)
+        self.combo.currentIndexChanged.connect(self.load_dashboard)
+        lay.addWidget(self.tabs, 1)
         lay.addWidget(self.reload_btn)
         lay.addWidget(cfg_btn)
 
@@ -173,6 +308,7 @@ class Window(QWidget):
         if self.thread and self.thread.isRunning():
             return
         self.combo.clear()
+        self.dash_cache.clear()
         self.reload_btn.setEnabled(False)
         self.status.setText("Carregando usuários…")
         self.thread = QThread(self)
@@ -246,6 +382,69 @@ class Window(QWidget):
         if negrito:
             item.setFont(self._negrito())
         self.table.setItem(row, 3, item)
+
+    def load_dashboard(self, *_):
+        self.dash_req += 1
+        if self.tabs.currentIndex() != 1:
+            return  # só consulta o Jira quando a aba está visível
+        account_id = self.combo.currentData()
+        if not account_id:
+            return
+        nome = self.combo.currentText()
+        self.dash_titulo.setText(f"{nome} — horas por mês (últimos 12 meses)")
+        if account_id in self.dash_cache:
+            self.render_dashboard(self.dash_cache[account_id])
+            return
+        for lbl in (self.kpi_atual, self.kpi_media, self.kpi_var):
+            lbl.setText("Calculando…")
+        self.chart.set_data([], [], 0)
+        meses = ultimos_meses(date.today())
+        (a0, m0), (a1, m1) = meses[0], meses[-1]
+        start = date(a0, m0 + 1, 1).isoformat()
+        end = date(a1 + (m1 == 11), (m1 + 1) % 12 + 1, 1).isoformat()
+        thread = QThread(self)
+        worker = MonthlyWorker(self.cfg, self.dash_req, account_id, start, end)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.done.connect(lambda rid, data, a=account_id: self.on_dashboard(rid, a, data))
+        worker.failed.connect(self.on_dashboard_error)
+        for sig in (worker.done, worker.failed):
+            sig.connect(thread.quit)
+        thread.finished.connect(lambda: self.dash_threads.remove((thread, worker)))
+        self.dash_threads.append((thread, worker))
+        thread.start()
+
+    def on_dashboard(self, req_id: int, account_id: str, data: dict):
+        self.dash_cache[account_id] = data
+        if req_id == self.dash_req:
+            self.render_dashboard(data)
+
+    def render_dashboard(self, data: dict):
+        meses = ultimos_meses(date.today())
+        valores = [data.get(f"{a}-{m + 1:02d}", 0) for a, m in meses]
+        anteriores = valores[:-1]
+        media = sum(anteriores) / len(anteriores)
+        atual = valores[-1]
+        a, m = meses[-1]
+        self.kpi_atual.setText(f"<b>{MESES[m]}/{a} (atual)</b><br>{fmt_horas(atual)}")
+        self.kpi_media.setText(f"<b>Média dos 11 meses anteriores</b><br>{fmt_horas(round(media))}")
+        if media:
+            var = (atual - media) / media * 100
+            seta = "▲" if var >= 0 else "▼"
+            self.kpi_var.setText(f"<b>Atual vs. média</b><br>{seta} {abs(var):.0f}%")
+        else:
+            self.kpi_var.setText("<b>Atual vs. média</b><br>—")
+        self.chart.set_data(meses, valores, media)
+        self.dash_legenda.setText(
+            "Barra com contorno = mês atual (parcial). Linha tracejada = média dos meses anteriores. "
+            "Valores em horas.")
+
+    def on_dashboard_error(self, req_id: int, msg: str):
+        if req_id != self.dash_req:
+            return
+        for lbl in (self.kpi_atual, self.kpi_media, self.kpi_var):
+            lbl.setText("Falha ao buscar horas.")
+        QMessageBox.warning(self, "Erro", msg)
 
     def on_hours_error(self, req_id: int, msg: str):
         if req_id != self.hours_req:

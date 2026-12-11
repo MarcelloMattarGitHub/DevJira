@@ -1,4 +1,7 @@
 """Cliente mínimo da API REST do Jira Cloud."""
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+
 import requests
 
 PAGE_SIZE = 100
@@ -84,3 +87,41 @@ class JiraClient:
                                "summary": issue["fields"].get("summary", ""),
                                "seconds": seconds, "dates": sorted(dates)})
         return sorted(result, key=lambda r: -r["seconds"])
+
+    def get_monthly_hours(self, account_id: str, start: str, end: str) -> dict[str, int]:
+        """Segundos lançados pela pessoa por mês em [start, end): {'YYYY-MM': segundos}.
+
+        Uma única busca de issues e uma leitura de worklogs por issue, em paralelo,
+        em vez de repetir a consulta para cada mês.
+        """
+        jql = (f'worklogAuthor = "{account_id}" AND worklogDate >= "{start}" '
+               f'AND worklogDate < "{end}"')
+        keys, token = [], None
+        while True:
+            params = {"jql": jql, "fields": "summary", "maxResults": 100}
+            if token:
+                params["nextPageToken"] = token
+            page = self._get("/search/jql", **params)
+            keys.extend(i["key"] for i in page.get("issues", []))
+            token = page.get("nextPageToken")
+            if page.get("isLast", True) or not token:
+                break
+
+        def worklogs(key: str) -> dict[str, int]:
+            out, offset = defaultdict(int), 0
+            while True:
+                wl = self._get(f"/issue/{key}/worklog", startAt=offset, maxResults=1000)
+                for w in wl.get("worklogs", []):
+                    if (w.get("author", {}).get("accountId") == account_id
+                            and start <= w["started"][:10] < end):
+                        out[w["started"][:7]] += w.get("timeSpentSeconds", 0)
+                offset += len(wl.get("worklogs", []))
+                if not wl.get("worklogs") or offset >= wl.get("total", 0):
+                    return out
+
+        total = defaultdict(int)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for part in pool.map(worklogs, keys):
+                for month, sec in part.items():
+                    total[month] += sec
+        return dict(total)
