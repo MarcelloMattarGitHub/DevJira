@@ -50,6 +50,19 @@ class JiraClient:
         ]
         return sorted(users, key=lambda u: (u.get("displayName") or "").lower())
 
+    def get_projects(self) -> list[dict]:
+        """Projetos ativos (status 'live': não arquivados nem na lixeira), ordenados por nome."""
+        projects, start = [], 0
+        while True:
+            page = self._get("/project/search", startAt=start, maxResults=PAGE_SIZE,
+                             status="live", expand="lead")
+            values = page.get("values", [])
+            projects.extend(values)
+            start += len(values)
+            if page.get("isLast", True) or not values:
+                break
+        return sorted(projects, key=lambda p: (p.get("name") or "").lower())
+
     def get_worked_hours(self, account_id: str, start: str, end: str) -> list[dict]:
         """Horas lançadas (worklogs) da pessoa em [start, end) — datas 'YYYY-MM-DD'.
 

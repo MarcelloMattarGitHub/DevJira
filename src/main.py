@@ -175,6 +175,24 @@ class MonthlyWorker(QObject):
             self.failed.emit(self.req_id, f"Erro inesperado: {e}")
 
 
+class ProjectsWorker(QObject):
+    done = Signal(list)
+    failed = Signal(str)
+
+    def __init__(self, cfg: dict):
+        super().__init__()
+        self.cfg = cfg
+
+    def run(self):
+        try:
+            client = JiraClient(self.cfg["url"], self.cfg["email"], self.cfg["token"])
+            self.done.emit(client.get_projects())
+        except JiraError as e:
+            self.failed.emit(str(e))
+        except Exception as e:
+            self.failed.emit(f"Erro inesperado: {e}")
+
+
 class ConfigDialog(QDialog):
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
@@ -220,6 +238,8 @@ class Window(QWidget):
         self.dash_threads = []
         self.dash_req = 0
         self.dash_cache = {}  # account_id -> {'YYYY-MM': segundos}
+        self.proj_threads = []
+        self.proj_loaded = False
 
         self.combo = QComboBox()
         self.combo.setEditable(True)  # permite digitar para filtrar
@@ -283,10 +303,25 @@ class Window(QWidget):
         dl.addWidget(self.chart, 1)
         dl.addWidget(self.dash_legenda)
 
+        proj_tab = QWidget()
+        pl = QVBoxLayout(proj_tab)
+        self.proj_status = QLabel("")
+        self.proj_table = QTableWidget(0, 4)
+        self.proj_table.setHorizontalHeaderLabels(["Chave", "Projeto", "Tipo", "Responsável"])
+        self.proj_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.proj_table.verticalHeader().setVisible(False)
+        self.proj_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.proj_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.proj_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        pl.addWidget(self.proj_status)
+        pl.addWidget(self.proj_table)
+
         self.tabs = QTabWidget()
         self.tabs.addTab(horas_tab, "Horas")
         self.tabs.addTab(dash_tab, "Dashboard")
+        self.tabs.addTab(proj_tab, "Projetos")
         self.tabs.currentChanged.connect(self.load_dashboard)
+        self.tabs.currentChanged.connect(self.load_projects)
         self.combo.currentIndexChanged.connect(self.load_dashboard)
         lay.addWidget(self.tabs, 1)
         lay.addWidget(self.reload_btn)
@@ -309,6 +344,8 @@ class Window(QWidget):
             return
         self.combo.clear()
         self.dash_cache.clear()
+        self.proj_loaded = False
+        self.load_projects()
         self.reload_btn.setEnabled(False)
         self.status.setText("Carregando usuários…")
         self.thread = QThread(self)
@@ -387,6 +424,39 @@ class Window(QWidget):
         """Roda na thread principal: solta só as threads que já terminaram."""
         self.hours_threads[:] = [t for t in self.hours_threads if t[0].isRunning()]
         self.dash_threads[:] = [t for t in self.dash_threads if t[0].isRunning()]
+        self.proj_threads[:] = [t for t in self.proj_threads if t[0].isRunning()]
+
+    def load_projects(self, *_):
+        if self.tabs.currentIndex() != 2 or self.proj_loaded or self.proj_threads:
+            return  # só consulta quando a aba está visível, uma vez por carga
+        if not all(self.cfg.get(k) for k in ("url", "email", "token")):
+            return
+        self.proj_status.setText("Carregando projetos…")
+        thread, worker = QThread(self), ProjectsWorker(self.cfg)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.done.connect(self.on_projects)
+        worker.failed.connect(self.on_projects_error)
+        for sig in (worker.done, worker.failed):
+            sig.connect(thread.quit)
+        thread.finished.connect(self._limpar_threads)
+        self.proj_threads.append((thread, worker))
+        thread.start()
+
+    def on_projects(self, projects: list):
+        self.proj_loaded = True
+        self.proj_table.setRowCount(len(projects))
+        tipos = {"software": "Software", "business": "Negócios", "service_desk": "Service desk"}
+        for i, p in enumerate(projects):
+            tipo = tipos.get(p.get("projectTypeKey"), p.get("projectTypeKey") or "")
+            lead = (p.get("lead") or {}).get("displayName", "")
+            for col, texto in enumerate([p.get("key", ""), p.get("name", ""), tipo, lead]):
+                self.proj_table.setItem(i, col, QTableWidgetItem(texto))
+        self.proj_status.setText(f"{len(projects)} projetos ativos")
+
+    def on_projects_error(self, msg: str):
+        self.proj_status.setText("Falha ao carregar projetos.")
+        QMessageBox.warning(self, "Erro", msg)
 
     def load_dashboard(self, *_):
         self.dash_req += 1
