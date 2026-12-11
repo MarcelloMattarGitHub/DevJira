@@ -1,10 +1,11 @@
 """Jira.app — lista as pessoas com acesso ao Jira em um combobox."""
+import math
 import sys
 
 from datetime import date, timedelta
 
 from PySide6.QtCore import QDate, QObject, QPointF, QRectF, QThread, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QDateEdit,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton,
@@ -113,6 +114,89 @@ class BarChart(QWidget):
             y = area.bottom() - area.height() * (self.media / 3600) / topo
             p.setPen(QPen(texto, 1.4, Qt.DashLine))
             p.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
+
+
+CORES_PIZZA = ["#3B82F6", "#F97316", "#10B981", "#EF4444", "#8B5CF6", "#EAB308",
+               "#06B6D4", "#EC4899", "#84CC16", "#6366F1", "#14B8A6", "#A16207"]
+
+
+def cor_pizza(i: int) -> QColor:
+    """Cor da i-ésima fatia: paleta fixa e, se passar dela, matizes extras."""
+    return QColor(CORES_PIZZA[i]) if i < len(CORES_PIZZA) else QColor.fromHsv((i * 47) % 360, 170, 210)
+
+
+class PieChart(QWidget):
+    """Pizza de horas por recurso, com legenda (nome, horas e %) na mesma ordem da tabela."""
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(190)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.fatias: list[tuple[str, int]] = []  # (nome, segundos), só quem tem horas
+
+    def set_data(self, fatias):
+        self.fatias = fatias
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        texto = self.palette().text().color()
+        total = sum(seg for _, seg in self.fatias)
+        if not total:
+            p.setPen(texto)
+            p.drawText(self.rect(), Qt.AlignCenter, "Sem horas lançadas no período.")
+            return
+        w, h = self.width(), self.height()
+        d = max(60, min(h - 16, int(w * 0.5)))
+        pie = QRectF(8, (h - d) / 2, d, d)
+        ang = 90 * 16  # começa no topo, sentido horário
+        fonte = QFont(self.font())
+        fonte.setPointSize(10)
+        p.setFont(fonte)
+        for i, (_, seg) in enumerate(self.fatias):
+            span = round(-360 * 16 * seg / total)
+            p.setPen(QPen(self.palette().window().color(), 1.5))
+            p.setBrush(cor_pizza(i))
+            p.drawPie(pie, ang, span)
+            if seg / total >= 0.06:  # percentual dentro da fatia, se couber
+                meio = math.radians((ang + span / 2) / 16)
+                c = pie.center()
+                r = d / 2 * 0.64
+                pos = QPointF(c.x() + r * math.cos(meio), c.y() - r * math.sin(meio))
+                p.setPen(QColor("white"))
+                f = QFont(fonte)
+                f.setBold(True)
+                p.setFont(f)
+                p.drawText(QRectF(pos.x() - 28, pos.y() - 10, 56, 20), Qt.AlignCenter,
+                           f"{seg / total * 100:.0f}%")
+                p.setFont(fonte)
+            ang += span
+
+        x = pie.right() + 18  # legenda
+        largura = w - x - 6
+        if largura < 60:
+            return
+        fm = QFontMetrics(fonte)
+        linha = 22
+        topo = max(4, (h - linha * (len(self.fatias) + 1)) / 2)
+        p.setPen(texto)
+        f = QFont(fonte)
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(QRectF(x, topo, largura, linha), Qt.AlignVCenter, f"Total: {fmt_horas(total)}")
+        p.setFont(fonte)
+        for i, (nome, seg) in enumerate(self.fatias):
+            y = topo + linha * (i + 1)
+            if y + linha > h:
+                break
+            p.setPen(Qt.NoPen)
+            p.setBrush(cor_pizza(i))
+            p.drawRoundedRect(QRectF(x, y + 5, 12, 12), 2, 2)
+            detalhe = f"  {fmt_horas(seg)} ({seg / total * 100:.0f}%)"
+            nome = fm.elidedText(nome, Qt.ElideRight, max(20, largura - 18 - fm.horizontalAdvance(detalhe)))
+            p.setPen(texto)
+            p.drawText(QRectF(x + 18, y, largura - 18, linha), Qt.AlignVCenter, nome + detalhe)
 
 
 import config
@@ -353,7 +437,11 @@ class Window(QWidget):
         pl.addWidget(self.proj_status)
         pl.addWidget(self.proj_table, 3)
         pl.addWidget(self.res_titulo)
-        pl.addWidget(self.res_table, 2)
+        self.pizza = PieChart()
+        res_lay = QHBoxLayout()
+        res_lay.addWidget(self.res_table, 1)
+        res_lay.addWidget(self.pizza, 1)
+        pl.addLayout(res_lay, 2)
 
         self.tabs = QTabWidget()
         self.tabs.addTab(horas_tab, "Horas")
@@ -479,6 +567,7 @@ class Window(QWidget):
             self.render_resources(self.res_cache[key])
             return
         self.res_table.setRowCount(0)
+        self.pizza.set_data([])
         self.res_titulo.setText(f"Recursos alocados — {nome} ({key}): calculando…")
         thread, worker = QThread(self), ResourcesWorker(self.cfg, self.res_req, key)
         worker.moveToThread(thread)
@@ -502,8 +591,16 @@ class Window(QWidget):
 
     def render_resources(self, rows: list):
         self.res_table.setRowCount(len(rows))
+        self.pizza.set_data([(r["name"], r["seconds"]) for r in rows if r["seconds"]])
+        cor = 0  # mesma ordem e mesma cor da pizza (só quem tem horas)
         for i, r in enumerate(rows):
-            self.res_table.setItem(i, 0, QTableWidgetItem(r["name"]))
+            item = QTableWidgetItem(r["name"])
+            if r["seconds"]:
+                pm = QPixmap(12, 12)
+                pm.fill(cor_pizza(cor))
+                item.setIcon(QIcon(pm))
+                cor += 1
+            self.res_table.setItem(i, 0, item)
             for col, texto in ((1, fmt_horas(r["seconds"]) if r["seconds"] else "—"),
                                (2, str(r["open"]) if r["open"] else "—")):
                 item = QTableWidgetItem(texto)
