@@ -194,6 +194,24 @@ class ProjectsWorker(QObject):
             self.failed.emit(f"Erro inesperado: {e}")
 
 
+class ResourcesWorker(QObject):
+    done = Signal(int, str, list)  # (id da requisição, chave do projeto, recursos)
+    failed = Signal(int, str)
+
+    def __init__(self, cfg: dict, req_id: int, key: str):
+        super().__init__()
+        self.cfg, self.req_id, self.key = cfg, req_id, key
+
+    def run(self):
+        try:
+            client = JiraClient(self.cfg["url"], self.cfg["email"], self.cfg["token"])
+            self.done.emit(self.req_id, self.key, client.get_project_resources(self.key, PROJ_DIAS))
+        except JiraError as e:
+            self.failed.emit(self.req_id, str(e))
+        except Exception as e:
+            self.failed.emit(self.req_id, f"Erro inesperado: {e}")
+
+
 class ConfigDialog(QDialog):
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
@@ -240,7 +258,10 @@ class Window(QWidget):
         self.dash_req = 0
         self.dash_cache = {}  # account_id -> {'YYYY-MM': segundos}
         self.proj_threads = []
+        self.res_threads = []
         self.proj_loaded = False
+        self.res_req = 0
+        self.res_cache = {}  # chave do projeto -> recursos
 
         self.combo = QComboBox()
         self.combo.setEditable(True)  # permite digitar para filtrar
@@ -314,8 +335,25 @@ class Window(QWidget):
         self.proj_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.proj_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.proj_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.proj_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.proj_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.proj_table.itemSelectionChanged.connect(self.load_resources)
+        self.res_titulo = QLabel(
+            f"Clique em um projeto para ver os recursos alocados "
+            f"(horas dos últimos {PROJ_DIAS} dias e cards abertos atribuídos).")
+        self.res_titulo.setStyleSheet("font-weight: bold;")
+        self.res_table = QTableWidget(0, 3)
+        self.res_table.setHorizontalHeaderLabels(
+            ["Recurso", f"Horas ({PROJ_DIAS}d)", "Cards abertos"])
+        self.res_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.res_table.verticalHeader().setVisible(False)
+        self.res_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in (1, 2):
+            self.res_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
         pl.addWidget(self.proj_status)
-        pl.addWidget(self.proj_table)
+        pl.addWidget(self.proj_table, 3)
+        pl.addWidget(self.res_titulo)
+        pl.addWidget(self.res_table, 2)
 
         self.tabs = QTabWidget()
         self.tabs.addTab(horas_tab, "Horas")
@@ -346,6 +384,7 @@ class Window(QWidget):
         self.combo.clear()
         self.dash_cache.clear()
         self.proj_loaded = False
+        self.res_cache.clear()
         self.load_projects()
         self.reload_btn.setEnabled(False)
         self.status.setText("Carregando usuários…")
@@ -426,6 +465,56 @@ class Window(QWidget):
         self.hours_threads[:] = [t for t in self.hours_threads if t[0].isRunning()]
         self.dash_threads[:] = [t for t in self.dash_threads if t[0].isRunning()]
         self.proj_threads[:] = [t for t in self.proj_threads if t[0].isRunning()]
+        self.res_threads[:] = [t for t in self.res_threads if t[0].isRunning()]
+
+    def load_resources(self):
+        self.res_req += 1  # invalida respostas de projetos clicados antes
+        linhas = self.proj_table.selectionModel().selectedRows()
+        if not linhas:
+            return
+        key = self.proj_table.item(linhas[0].row(), 0).text()
+        nome = self.proj_table.item(linhas[0].row(), 1).text()
+        self.res_titulo.setText(f"Recursos alocados — {nome} ({key})")
+        if key in self.res_cache:
+            self.render_resources(self.res_cache[key])
+            return
+        self.res_table.setRowCount(0)
+        self.res_titulo.setText(f"Recursos alocados — {nome} ({key}): calculando…")
+        thread, worker = QThread(self), ResourcesWorker(self.cfg, self.res_req, key)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.done.connect(self.on_resources)
+        worker.failed.connect(self.on_resources_error)
+        for sig in (worker.done, worker.failed):
+            sig.connect(thread.quit)
+        thread.finished.connect(self._limpar_threads)
+        self.res_threads.append((thread, worker))
+        thread.start()
+
+    def on_resources(self, req_id: int, key: str, rows: list):
+        self.res_cache[key] = rows
+        if req_id != self.res_req:
+            return
+        linhas = self.proj_table.selectionModel().selectedRows()
+        nome = self.proj_table.item(linhas[0].row(), 1).text() if linhas else key
+        self.res_titulo.setText(f"Recursos alocados — {nome} ({key})")
+        self.render_resources(rows)
+
+    def render_resources(self, rows: list):
+        self.res_table.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            self.res_table.setItem(i, 0, QTableWidgetItem(r["name"]))
+            for col, texto in ((1, fmt_horas(r["seconds"]) if r["seconds"] else "—"),
+                               (2, str(r["open"]) if r["open"] else "—")):
+                item = QTableWidgetItem(texto)
+                item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.res_table.setItem(i, col, item)
+
+    def on_resources_error(self, req_id: int, msg: str):
+        if req_id != self.res_req:
+            return
+        self.res_titulo.setText("Falha ao buscar os recursos.")
+        QMessageBox.warning(self, "Erro", msg)
 
     def load_projects(self, *_):
         if self.tabs.currentIndex() != 2 or self.proj_loaded or self.proj_threads:

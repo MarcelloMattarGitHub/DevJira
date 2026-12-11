@@ -77,6 +77,44 @@ class JiraClient:
             abertos = dict(zip(com_horas, pool.map(tem_aberto, com_horas)))
         return [p for p in self.get_projects() if abertos.get(p["key"])]
 
+    def get_project_resources(self, key: str, days: int = 60) -> list[dict]:
+        """Pessoas do projeto: horas lançadas nos últimos `days` dias e cards abertos atribuídos.
+
+        Retorna [{name, seconds, open}], ordenada por horas e depois por cards abertos.
+        """
+        desde = (date.today() - timedelta(days=days)).isoformat()
+        pessoas: dict[str, dict] = {}
+
+        def pessoa(account_id: str, nome: str) -> dict:
+            return pessoas.setdefault(account_id or nome, {"name": nome, "seconds": 0, "open": 0})
+
+        for i in self._search_issues(f'project = "{key}" AND statusCategory != Done', "assignee"):
+            a = i["fields"].get("assignee")
+            if a:
+                pessoa(a.get("accountId"), a.get("displayName", "?"))["open"] += 1
+
+        com_horas = [i["key"] for i in self._search_issues(
+            f'project = "{key}" AND worklogDate >= "{desde}"', "summary")]
+
+        def worklogs(issue_key: str) -> list[tuple]:
+            out, offset = [], 0
+            while True:
+                wl = self._get(f"/issue/{issue_key}/worklog", startAt=offset, maxResults=1000)
+                for w in wl.get("worklogs", []):
+                    if w["started"][:10] >= desde:
+                        au = w.get("author", {})
+                        out.append((au.get("accountId"), au.get("displayName", "?"),
+                                    w.get("timeSpentSeconds", 0)))
+                offset += len(wl.get("worklogs", []))
+                if not wl.get("worklogs") or offset >= wl.get("total", 0):
+                    return out
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for parte in pool.map(worklogs, com_horas):
+                for account_id, nome, seg in parte:
+                    pessoa(account_id, nome)["seconds"] += seg
+        return sorted(pessoas.values(), key=lambda r: (-r["seconds"], -r["open"], r["name"].lower()))
+
     def get_projects(self) -> list[dict]:
         """Projetos não arquivados nem na lixeira (status 'live'), ordenados por nome."""
         projects, start = [], 0
