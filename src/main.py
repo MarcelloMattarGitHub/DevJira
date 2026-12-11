@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+PROJ_DIAS = 60  # projeto ativo = tem horas lançadas nesse prazo e cards abertos
 PERIODOS = ["Dia", "Semana", "Mês", "Ano"]
 
 
@@ -186,7 +187,7 @@ class ProjectsWorker(QObject):
     def run(self):
         try:
             client = JiraClient(self.cfg["url"], self.cfg["email"], self.cfg["token"])
-            self.done.emit(client.get_projects())
+            self.done.emit(client.get_active_projects(PROJ_DIAS))
         except JiraError as e:
             self.failed.emit(str(e))
         except Exception as e:
@@ -452,7 +453,8 @@ class Window(QWidget):
             lead = (p.get("lead") or {}).get("displayName", "")
             for col, texto in enumerate([p.get("key", ""), p.get("name", ""), tipo, lead]):
                 self.proj_table.setItem(i, col, QTableWidgetItem(texto))
-        self.proj_status.setText(f"{len(projects)} projetos ativos")
+        self.proj_status.setText(
+            f"{len(projects)} projeto(s) com cards abertos e horas lançadas nos últimos {PROJ_DIAS} dias")
 
     def on_projects_error(self, msg: str):
         self.proj_status.setText("Falha ao carregar projetos.")

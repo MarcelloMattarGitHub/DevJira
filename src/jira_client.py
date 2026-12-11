@@ -1,5 +1,6 @@
 """Cliente mínimo da API REST do Jira Cloud."""
 from collections import defaultdict
+from datetime import date, timedelta
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
@@ -50,8 +51,34 @@ class JiraClient:
         ]
         return sorted(users, key=lambda u: (u.get("displayName") or "").lower())
 
+    def _search_issues(self, jql: str, fields: str, limit: int | None = None) -> list[dict]:
+        issues, token = [], None
+        while True:
+            params = {"jql": jql, "fields": fields, "maxResults": min(limit or 100, 100)}
+            if token:
+                params["nextPageToken"] = token
+            page = self._get("/search/jql", **params)
+            issues.extend(page.get("issues", []))
+            token = page.get("nextPageToken")
+            if limit or page.get("isLast", True) or not token:
+                return issues
+
+    def get_active_projects(self, days: int = 60) -> list[dict]:
+        """Projetos com ao menos um card aberto e algum worklog nos últimos `days` dias."""
+        desde = (date.today() - timedelta(days=days)).isoformat()
+        issues = self._search_issues(f'worklogDate >= "{desde}"', "project")
+        com_horas = {i["fields"]["project"]["key"] for i in issues}
+
+        def tem_aberto(key: str) -> bool:
+            return bool(self._search_issues(
+                f'project = "{key}" AND statusCategory != Done', "project", limit=1))
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            abertos = dict(zip(com_horas, pool.map(tem_aberto, com_horas)))
+        return [p for p in self.get_projects() if abertos.get(p["key"])]
+
     def get_projects(self) -> list[dict]:
-        """Projetos ativos (status 'live': não arquivados nem na lixeira), ordenados por nome."""
+        """Projetos não arquivados nem na lixeira (status 'live'), ordenados por nome."""
         projects, start = [], 0
         while True:
             page = self._get("/project/search", startAt=start, maxResults=PAGE_SIZE,
