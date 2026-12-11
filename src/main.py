@@ -156,7 +156,7 @@ class HoursWorker(QObject):
 
 
 class MonthlyWorker(QObject):
-    done = Signal(int, dict)
+    done = Signal(int, str, dict)  # (id da requisição, account_id, {'YYYY-MM': segundos})
     failed = Signal(int, str)
 
     def __init__(self, cfg: dict, req_id: int, account_id: str, start: str, end: str):
@@ -167,7 +167,7 @@ class MonthlyWorker(QObject):
     def run(self):
         try:
             client = JiraClient(self.cfg["url"], self.cfg["email"], self.cfg["token"])
-            self.done.emit(self.req_id,
+            self.done.emit(self.req_id, self.account_id,
                            client.get_monthly_hours(self.account_id, self.start, self.end))
         except JiraError as e:
             self.failed.emit(self.req_id, str(e))
@@ -347,7 +347,7 @@ class Window(QWidget):
         worker.failed.connect(self.on_hours_error)
         for sig in (worker.done, worker.failed):
             sig.connect(thread.quit)
-        thread.finished.connect(lambda: self.hours_threads.remove((thread, worker)))
+        thread.finished.connect(self._limpar_threads)
         self.hours_threads.append((thread, worker))
         thread.start()
 
@@ -383,6 +383,11 @@ class Window(QWidget):
             item.setFont(self._negrito())
         self.table.setItem(row, 3, item)
 
+    def _limpar_threads(self):
+        """Roda na thread principal: solta só as threads que já terminaram."""
+        self.hours_threads[:] = [t for t in self.hours_threads if t[0].isRunning()]
+        self.dash_threads[:] = [t for t in self.dash_threads if t[0].isRunning()]
+
     def load_dashboard(self, *_):
         self.dash_req += 1
         if self.tabs.currentIndex() != 1:
@@ -406,11 +411,11 @@ class Window(QWidget):
         worker = MonthlyWorker(self.cfg, self.dash_req, account_id, start, end)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.done.connect(lambda rid, data, a=account_id: self.on_dashboard(rid, a, data))
+        worker.done.connect(self.on_dashboard)
         worker.failed.connect(self.on_dashboard_error)
         for sig in (worker.done, worker.failed):
             sig.connect(thread.quit)
-        thread.finished.connect(lambda: self.dash_threads.remove((thread, worker)))
+        thread.finished.connect(self._limpar_threads)
         self.dash_threads.append((thread, worker))
         thread.start()
 
