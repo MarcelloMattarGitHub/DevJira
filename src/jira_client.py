@@ -115,6 +115,41 @@ class JiraClient:
                     pessoa(account_id, nome)["seconds"] += seg
         return sorted(pessoas.values(), key=lambda r: (-r["seconds"], -r["open"], r["name"].lower()))
 
+    def get_hours_report(self, start: str, end: str) -> list[dict]:
+        """Horas de todas as pessoas em [start, end): uma busca de issues e uma leitura de
+        worklogs por issue (em paralelo), agrupadas por autor.
+
+        Retorna [{account_id, name, seconds, days, issues}], ordenada por horas.
+        """
+        keys = [i["key"] for i in self._search_issues(
+            f'worklogDate >= "{start}" AND worklogDate < "{end}"', "summary")]
+
+        def worklogs(key: str) -> list[tuple]:
+            out, offset = [], 0
+            while True:
+                wl = self._get(f"/issue/{key}/worklog", startAt=offset, maxResults=1000)
+                for w in wl.get("worklogs", []):
+                    if start <= w["started"][:10] < end:
+                        au = w.get("author", {})
+                        out.append((au.get("accountId") or au.get("displayName", "?"),
+                                    au.get("displayName", "?"), key,
+                                    w["started"][:10], w.get("timeSpentSeconds", 0)))
+                offset += len(wl.get("worklogs", []))
+                if not wl.get("worklogs") or offset >= wl.get("total", 0):
+                    return out
+
+        pessoas: dict[str, dict] = {}
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for parte in pool.map(worklogs, keys):
+                for account_id, nome, key, dia, seg in parte:
+                    p = pessoas.setdefault(account_id, {"account_id": account_id, "name": nome,
+                                                        "seconds": 0, "days": set(), "issues": set()})
+                    p["seconds"] += seg
+                    p["days"].add(dia)
+                    p["issues"].add(key)
+        return sorted(({**p, "days": len(p["days"]), "issues": len(p["issues"])}
+                       for p in pessoas.values()), key=lambda r: -r["seconds"])
+
     def get_projects(self) -> list[dict]:
         """Projetos não arquivados nem na lixeira (status 'live'), ordenados por nome."""
         projects, start = [], 0

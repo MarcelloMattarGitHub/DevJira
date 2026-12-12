@@ -296,6 +296,24 @@ class ResourcesWorker(QObject):
             self.failed.emit(self.req_id, f"Erro inesperado: {e}")
 
 
+class ReportWorker(QObject):
+    done = Signal(int, list)
+    failed = Signal(int, str)
+
+    def __init__(self, cfg: dict, req_id: int, start: str, end: str):
+        super().__init__()
+        self.cfg, self.req_id, self.start, self.end = cfg, req_id, start, end
+
+    def run(self):
+        try:
+            client = JiraClient(self.cfg["url"], self.cfg["email"], self.cfg["token"])
+            self.done.emit(self.req_id, client.get_hours_report(self.start, self.end))
+        except JiraError as e:
+            self.failed.emit(self.req_id, str(e))
+        except Exception as e:
+            self.failed.emit(self.req_id, f"Erro inesperado: {e}")
+
+
 class ConfigDialog(QDialog):
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
@@ -343,6 +361,8 @@ class Window(QWidget):
         self.dash_cache = {}  # account_id -> {'YYYY-MM': segundos}
         self.proj_threads = []
         self.res_threads = []
+        self.rep_threads = []
+        self.rep_req = 0
         self.proj_loaded = False
         self.res_req = 0
         self.res_cache = {}  # chave do projeto -> recursos
@@ -443,10 +463,40 @@ class Window(QWidget):
         res_lay.addWidget(self.pizza, 1)
         pl.addLayout(res_lay, 2)
 
+        rep_tab = QWidget()
+        rl = QVBoxLayout(rep_tab)
+        self.rep_periodo = QComboBox()
+        self.rep_periodo.addItems(PERIODOS)
+        self.rep_periodo.setCurrentText("Mês")
+        self.rep_data = QDateEdit(QDate.currentDate())
+        self.rep_data.setCalendarPopup(True)
+        self.rep_data.setDisplayFormat("dd/MM/yyyy")
+        self.rep_btn = QPushButton("Gerar relatório")
+        self.rep_btn.clicked.connect(self.load_report)
+        self.rep_intervalo = QLabel("")
+        rcab = QHBoxLayout()
+        for w in (QLabel("Período:"), self.rep_periodo, QLabel("até"), self.rep_data,
+                  self.rep_btn, self.rep_intervalo):
+            rcab.addWidget(w)
+        rcab.addStretch()
+        self.rep_total = QLabel("Escolha o período e a data e clique em Gerar relatório.")
+        self.rep_total.setStyleSheet("font-size: 16px; font-weight: bold;")
+        self.rep_table = QTableWidget(0, 5)
+        self.rep_table.setHorizontalHeaderLabels(["Pessoa", "Horas", "% do total", "Dias trabalhados", "Cards"])
+        self.rep_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.rep_table.verticalHeader().setVisible(False)
+        self.rep_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in (1, 2, 3, 4):
+            self.rep_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        rl.addLayout(rcab)
+        rl.addWidget(self.rep_total)
+        rl.addWidget(self.rep_table)
+
         self.tabs = QTabWidget()
         self.tabs.addTab(horas_tab, "Horas")
         self.tabs.addTab(dash_tab, "Dashboard")
         self.tabs.addTab(proj_tab, "Projetos")
+        self.tabs.addTab(rep_tab, "Relatório")
         self.tabs.currentChanged.connect(self.load_dashboard)
         self.tabs.currentChanged.connect(self.load_projects)
         self.combo.currentIndexChanged.connect(self.load_dashboard)
@@ -554,6 +604,70 @@ class Window(QWidget):
         self.dash_threads[:] = [t for t in self.dash_threads if t[0].isRunning()]
         self.proj_threads[:] = [t for t in self.proj_threads if t[0].isRunning()]
         self.res_threads[:] = [t for t in self.res_threads if t[0].isRunning()]
+        self.rep_threads[:] = [t for t in self.rep_threads if t[0].isRunning()]
+
+    def load_report(self):
+        self.rep_req += 1
+        tipo = self.rep_periodo.currentText()
+        ate = self.rep_data.date().toPython()
+        ini, _ = intervalo(tipo, ate)
+        self.rep_intervalo.setText(f"({ini:%d/%m/%Y} a {ate:%d/%m/%Y})")
+        self.rep_table.setRowCount(0)
+        self.rep_total.setText("Calculando horas de todos…")
+        self.rep_btn.setEnabled(False)
+        thread = QThread(self)
+        worker = ReportWorker(self.cfg, self.rep_req, ini.isoformat(), (ate + timedelta(days=1)).isoformat())
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.done.connect(self.on_report)
+        worker.failed.connect(self.on_report_error)
+        for sig in (worker.done, worker.failed):
+            sig.connect(thread.quit)
+        thread.finished.connect(self._limpar_threads)
+        self.rep_threads.append((thread, worker))
+        thread.start()
+
+    def on_report(self, req_id: int, rows: list):
+        if req_id != self.rep_req:
+            return
+        self.rep_btn.setEnabled(True)
+        com_horas = {r["account_id"] for r in rows}
+        for i in range(self.combo.count()):  # inclui quem não lançou nada
+            if self.combo.itemData(i) not in com_horas:
+                rows.append({"account_id": self.combo.itemData(i), "name": self.combo.itemText(i),
+                             "seconds": 0, "days": 0, "issues": 0})
+        total = sum(r["seconds"] for r in rows)
+        trabalharam = sum(1 for r in rows if r["seconds"])
+        self.rep_total.setText(f"Total: {fmt_horas(total)} — {trabalharam} pessoa(s) com horas lançadas")
+        self.rep_table.setRowCount(len(rows) + 1)
+
+        def put(row, col, texto, negrito=False):
+            item = QTableWidgetItem(texto)
+            if col:
+                item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            if negrito:
+                f = item.font()
+                f.setBold(True)
+                item.setFont(f)
+            self.rep_table.setItem(row, col, item)
+
+        for i, r in enumerate(rows):
+            sec = r["seconds"]
+            put(i, 0, r["name"])
+            put(i, 1, fmt_horas(sec) if sec else "—")
+            put(i, 2, f"{sec / total * 100:.1f}%".replace(".", ",") if sec else "—")
+            put(i, 3, str(r["days"]) if sec else "—")
+            put(i, 4, str(r["issues"]) if sec else "—")
+        fim = len(rows)
+        for col, texto in enumerate(["TOTAL", fmt_horas(total), "100%" if total else "—", "", ""]):
+            put(fim, col, texto, negrito=True)
+
+    def on_report_error(self, req_id: int, msg: str):
+        if req_id != self.rep_req:
+            return
+        self.rep_btn.setEnabled(True)
+        self.rep_total.setText("Falha ao gerar o relatório.")
+        QMessageBox.warning(self, "Erro", msg)
 
     def load_resources(self):
         self.res_req += 1  # invalida respostas de projetos clicados antes
